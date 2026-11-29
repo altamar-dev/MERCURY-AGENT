@@ -9,6 +9,23 @@ minor versions can still change behaviour.
 
 ### Added
 
+- **SMS consent bridge (off by default, native providers only).** With
+  `compliance.sms_consent_bridge: true`, email 1 of an English sequence carries an SMS disclosure
+  above the legal footer. It names one fixed sender (`compliance.sms_sender`, else
+  `persona.company`). The exact text is stored on the sent row (`outbox.sms_disclosure`). A custom
+  `sms_disclosure_en` must keep `{sender}`, STOP and HELP.
+  - A reply is kept as evidence in the new append-only `sms_consent_replies` table only when all
+    of these hold: it answers that email (In-Reply-To, else the last References id) within 30 days;
+    its own words are a whole-message yes naming texting ("text", "txt" or "sms") with exactly one
+    valid mobile number; the classifier says `interested`; the address has no opt-out, exclusion or
+    earlier refusal.
+  - A yes, texting or HELP reply in that thread goes to a person instead of an auto-reply. A "no"
+    is still closed as lost.
+  - Carrier opt-out keywords (STOP, CANCEL, QUIT, ...) in that thread opt out, whatever the
+    current setting.
+  - An opt-out, "no" or "don't text me" from anyone who got the disclosure appends a `revoked`
+    row (migration v27), which blocks every later grant.
+  - `mercury sms-consents` lists the rows. Mercury sends no texts. See docs/sms-consent-bridge.md.
 - **One word limit per step, enforced before anything is staged.** `writer.word_limits`
   (defaults 90, 80 and 50) is the only place a length lives: every prompt number is rendered
   from it, the static markdown no longer states a body length, and the same limits are

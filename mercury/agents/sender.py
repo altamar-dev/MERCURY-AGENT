@@ -28,7 +28,7 @@ import time
 import re
 from datetime import date, datetime, timedelta, timezone
 
-from mercury import holds
+from mercury import holds, sms_bridge
 from mercury.brain import Brain
 from mercury.config import MercuryConfig, EnvConfig
 from mercury.demos import check_campaign as demo_check_campaign
@@ -130,16 +130,21 @@ _EN_MARKERS = (" the ", " and ", " you ", " your ", " with ", " for ",
                " that ", " on ", " is ", " are ", " to ", " of ")
 
 
+def is_spanish(body: str) -> bool:
+    """The draft's language, by stopword counts (drafts are ES or EN)."""
+    padded = f" {(body or '').lower()} "
+    es = sum(padded.count(m) for m in _ES_MARKERS)
+    en = sum(padded.count(m) for m in _EN_MARKERS)
+    return es > en
+
+
 def with_legal_footer(config, body: str) -> str:
     """Append company + postal address + opt-out line (CAN-SPAM) in the
     language of the email. Kept out of the draft so the writer never
     rewrites or drops it. The placement test sends the same footer, so it
     tests the email prospects actually get."""
     c = config.compliance
-    padded = f" {body.lower()} "
-    es = sum(padded.count(m) for m in _ES_MARKERS)
-    en = sum(padded.count(m) for m in _EN_MARKERS)
-    opt_out = c.opt_out_line_es if es > en else c.opt_out_line_en
+    opt_out = c.opt_out_line_es if is_spanish(body) else c.opt_out_line_en
     company = config.persona.company
     return f"{body.rstrip()}\n\n{company} · {c.postal_address.strip()}\n{opt_out}"
 
@@ -905,6 +910,12 @@ class Sender:
                 self._log_unclaimed(item, claim, detail)
                 continue
             body_out = item["body"]
+            sms_disclosure = ""
+            if item["kind"] == "sequence":
+                # SMS consent bridge (off by default): email 1 in English only.
+                # The exact text is kept on the sent row.
+                body_out, sms_disclosure = sms_bridge.with_disclosure(
+                    self.config, body_out, step=item.get("step"), spanish=is_spanish(body_out))
             if item["kind"] != "reply":
                 body_out = self._with_legal_footer(body_out)
             if item["kind"] != "sequence":
@@ -976,6 +987,8 @@ class Sender:
             sent_thread = {}
             if item["kind"] == "sequence":
                 sent_thread = {f: thread.get(f, "") for f in THREAD_FIELDS if f != "thread_ref"}
+            if sms_disclosure:
+                sent_thread["sms_disclosure"] = sms_disclosure
             await self.state.update_outbox_item(
                 item["id"], status="sent", sent_at=now_iso, body=body_out,
                 message_id=result.message_id, thread_ref=result.thread_ref,

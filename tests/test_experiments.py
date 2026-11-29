@@ -1061,14 +1061,14 @@ def test_migration_adds_experiments_and_leaves_old_mail_unassigned():
         drop_experiment_schema(conn)
         conn.execute("INSERT INTO outbox (id, prospect_id, to_email, subject, body, status, step) "
                      "VALUES ('legacy1', 'p1', 'jo@example.org', 's', 'b', 'sent', 1)")
-        conn.execute(f"PRAGMA user_version = {len(MIGRATIONS) - 1}")
+        conn.execute("PRAGMA user_version = 25")  # just before the experiments migration (v26)
         conn.commit()
         conn.close()
 
         asyncio.run(StateManager(db).init_db())
         conn = sqlite3.connect(db)
         conn.row_factory = sqlite3.Row
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS) == 26
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == len(MIGRATIONS) == 27
         legacy = dict(conn.execute("SELECT * FROM outbox WHERE id = 'legacy1'").fetchone())
         assert (legacy["experiment_id"], legacy["experiment_revision_id"],
                 legacy["experiment_arm_id"]) == ("", "", "")

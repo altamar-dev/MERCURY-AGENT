@@ -1629,6 +1629,39 @@ def cmd_holds(args):
         sys.exit(1)
 
 
+def cmd_sms_consents(args):
+    """YES replies to the SMS disclosure, kept as evidence (read-only)."""
+    import json
+
+    from mercury import sms_bridge
+    from mercury.state import StateManager
+
+    async def _run():
+        state = StateManager()
+        await state.init_db()
+        config = _load_config_quiet()
+        rows = await state.list_sms_consent_replies(limit=args.limit)
+        if args.json:
+            return print(json.dumps(rows, indent=2, default=str))
+        on = bool(config) and sms_bridge.enabled(config)
+        print(f"\n  SMS consent bridge: {'on' if on else 'off'} "
+              "(compliance.sms_consent_bridge; native providers only). Mercury sends no texts.")
+        if on:
+            print(f"  Disclosure on email 1 (English): "
+                  f"{sms_bridge.disclosure_text(config) or '(none: set compliance.sms_sender or persona.company)'}")
+        if not rows:
+            return print("\n  No YES replies recorded.\n")
+        print(f"\n  {'Recorded':<17} {'Action':<8} {'Phone':<13} {'Email':<32} Reply")
+        for r in rows:
+            excerpt = "".join(ch for ch in " ".join((r["reply_excerpt"] or "").split())
+                              if ch.isprintable())[:40]
+            print(f"  {str(r['created_at'])[:16]:<17} {r['action']:<8} {r['phone'] or '(none)':<13} "
+                  f"{r['email']:<32} {excerpt}")
+        print()
+
+    asyncio.run(_run())
+
+
 def cmd_paused(args):
     """Contacts whose sequence is paused by an out-of-office reply."""
     import json
@@ -2094,6 +2127,12 @@ def main():
     sub.add_argument("--released", action="store_true", help="list: show past holds")
     sub.add_argument("--json", action="store_true", help="Machine-readable output")
     sub.set_defaults(func=cmd_holds)
+
+    sub = subparsers.add_parser(
+        "sms-consents", help="YES replies to the SMS disclosure (evidence, read-only)")
+    sub.add_argument("--limit", type=int, default=200)
+    sub.add_argument("--json", action="store_true", help="Machine-readable output")
+    sub.set_defaults(func=cmd_sms_consents)
 
     sub = subparsers.add_parser(
         "paused", help="Out-of-office pauses: list, set-date, resume")
