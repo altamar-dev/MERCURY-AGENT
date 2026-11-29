@@ -328,6 +328,7 @@ mercury paused                # Contacts paused by an out-of-office reply; set-d
 mercury health                # Deliverability verdict per sending domain (too young / not enough data / keep / cancel candidate)
 mercury mail placement        # Send email 1 to your seed inboxes and read where it landed; --dry-run, show / check / mark
 mercury demos                 # Demo gate: who waits for a demo; ready / request / retire EMAIL_OR_ID
+mercury sms-consents          # SMS consent bridge evidence (YES replies, revocations); read-only
 ```
 
 ### Common Issues

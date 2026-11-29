@@ -385,9 +385,21 @@ class ComplianceConfig(BaseModel):
     # SMS consent bridge (mercury/sms_bridge.py, docs/sms-consent-bridge.md).
     # Off by default. When on, email 1 of an English sequence carries the
     # disclosure, and a YES reply is kept as evidence in sms_consent_replies.
-    # Mercury itself never sends a text. {sender} renders as "<first name> at <company>".
+    # Mercury itself never sends a text. Native providers (gmail, smtp) only.
     sms_consent_bridge: bool = False
+    # Who will text, as it should read in the disclosure (e.g. "Carlos at Altamar").
+    # Empty -> persona.company. The same words go into the carrier registration.
+    sms_sender: str = ""
+    # Optional custom wording; must contain {sender}, STOP and HELP.
     sms_disclosure_en: str = ""
+
+    @field_validator("sms_disclosure_en")
+    @classmethod
+    def _valid_disclosure(cls, v: str) -> str:
+        v = (v or "").strip()
+        if v and not all(part in v for part in ("{sender}", "STOP", "HELP")):
+            raise ValueError("sms_disclosure_en must contain {sender}, STOP and HELP")
+        return v
 
 
 DEMO_KINDS = ("voice", "website")

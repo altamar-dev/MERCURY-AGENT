@@ -114,7 +114,7 @@ def test_migration_order_contact_policy_v14_v15_then_pauses_v16_demos_v17():
 
 _FULL_TABLES = {"suppressions", "company_holds", "sequence_pauses", "demos",
                 "command_requests", "audit_log", "offer_routes", "pains",
-                "registry_lookups", "registry_name_reviews"}
+                "registry_lookups", "registry_name_reviews", "sms_consent_replies"}
 
 
 def _assert_full_schema(db: str) -> None:

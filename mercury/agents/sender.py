@@ -910,11 +910,12 @@ class Sender:
                 self._log_unclaimed(item, claim, detail)
                 continue
             body_out = item["body"]
+            sms_disclosure = ""
             if item["kind"] == "sequence":
                 # SMS consent bridge (off by default): email 1 in English only.
-                body_out = sms_bridge.with_disclosure(
-                    self.config, body_out, step=int(item.get("step") or 1),
-                    spanish=is_spanish(body_out))
+                # The exact text is kept on the sent row.
+                body_out, sms_disclosure = sms_bridge.with_disclosure(
+                    self.config, body_out, step=item.get("step"), spanish=is_spanish(body_out))
             if item["kind"] != "reply":
                 body_out = self._with_legal_footer(body_out)
             if item["kind"] != "sequence":
@@ -986,6 +987,8 @@ class Sender:
             sent_thread = {}
             if item["kind"] == "sequence":
                 sent_thread = {f: thread.get(f, "") for f in THREAD_FIELDS if f != "thread_ref"}
+            if sms_disclosure:
+                sent_thread["sms_disclosure"] = sms_disclosure
             await self.state.update_outbox_item(
                 item["id"], status="sent", sent_at=now_iso, body=body_out,
                 message_id=result.message_id, thread_ref=result.thread_ref,

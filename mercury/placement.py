@@ -503,7 +503,7 @@ async def run(state, config, env, pool, *, subject: str, body: str,
     say = progress or (lambda _msg: None)
     # Email 1 exactly as prospects get it, SMS disclosure included when on.
     body_out = with_legal_footer(config, sms_bridge.with_disclosure(
-        config, body, step=1, spanish=is_spanish(body)))
+        config, body, step=1, spanish=is_spanish(body))[0])
     senders = [(f["email"], f["domain"], "fleet", f["provider"])
                for f in p["fleet"] if f["configured"]]
     if p["control"] and p["control"]["configured"]:

@@ -1645,15 +1645,17 @@ def cmd_sms_consents(args):
             return print(json.dumps(rows, indent=2, default=str))
         on = bool(config) and sms_bridge.enabled(config)
         print(f"\n  SMS consent bridge: {'on' if on else 'off'} "
-              "(compliance.sms_consent_bridge). Mercury sends no texts.")
+              "(compliance.sms_consent_bridge; native providers only). Mercury sends no texts.")
         if on:
-            print(f"  Disclosure on email 1 (English): {sms_bridge.disclosure_text(config)}")
+            print(f"  Disclosure on email 1 (English): "
+                  f"{sms_bridge.disclosure_text(config) or '(none: set compliance.sms_sender or persona.company)'}")
         if not rows:
             return print("\n  No YES replies recorded.\n")
-        print(f"\n  {'Received':<17} {'Phone':<13} {'Email':<32} Reply")
+        print(f"\n  {'Recorded':<17} {'Action':<8} {'Phone':<13} {'Email':<32} Reply")
         for r in rows:
-            excerpt = " ".join((r["reply_excerpt"] or "").split())[:40]
-            print(f"  {str(r['created_at'])[:16]:<17} {r['phone'] or '(none)':<13} "
+            excerpt = "".join(ch for ch in " ".join((r["reply_excerpt"] or "").split())
+                              if ch.isprintable())[:40]
+            print(f"  {str(r['created_at'])[:16]:<17} {r['action']:<8} {r['phone'] or '(none)':<13} "
                   f"{r['email']:<32} {excerpt}")
         print()
 

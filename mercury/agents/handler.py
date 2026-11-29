@@ -344,13 +344,20 @@ class Handler:
 
         # 1. Classify intent. Hard keyword checks run FIRST and override
         # the LLM — opt-outs and legal threats must never be missed.
-        own_words = self._own_words(reply_text)
+        # The sent email carrying the SMS disclosure that this reply answers
+        # directly (In-Reply-To), or anywhere in its thread (References),
+        # whatever the bridge setting is now: STOP and HELP then mean what the
+        # disclosure promised, and its exact text is cut from their words.
+        disclosure, in_thread = await self._answered_disclosure(prospect, reply_meta)
+        own_words = self._own_words(
+            reply_text, (in_thread or {}).get("sms_disclosure", "")[:50])
         text_lower = own_words.lower()
         first_line = re.sub(r"[^\w ]", " ", text_lower.split("\n", 1)[0]).strip()
         if (
             any(p in text_lower for p in OPT_OUT_PATTERNS)
             or any(rx.search(text_lower) for rx in OPT_OUT_REGEXES)
             or first_line in OPT_OUT_EXACT
+            or (in_thread and sms_bridge.is_stop(first_line))
         ):
             intent = "unsubscribe"
         elif any(p in text_lower for p in ESCALATION_PATTERNS):
@@ -421,10 +428,34 @@ class Handler:
             await self.state.update_conversation(convo.id, stage=new_stage)
             convo.stage = new_stage
 
-        # 2c. SMS consent bridge (off by default): keep a YES to the
-        # disclosure as evidence. An opt-out or escalation never counts.
-        if intent not in ("unsubscribe", "escalate"):
-            await self._record_sms_consent(prospect, own_words, inbound_id)
+        # 2c. SMS consent bridge. A "no", an opt-out or "don't text me" from
+        # someone who got the disclosure (or has a recorded YES) is kept as a
+        # revocation. A HELP, a yes, a number or a texting question in reply to
+        # the disclosure thread goes to a person, never an auto-reply; a clean
+        # "yes, text me at <number>" to the disclosure email itself is also kept
+        # as evidence (bridge on).
+        if (intent in ("unsubscribe", "not_interested", "escalate")
+                or sms_bridge.refuses_sms(own_words)):
+            await self._revoke_sms_consent(prospect, own_words, inbound_id, reply_meta,
+                                           exposed=bool(in_thread))
+        elif in_thread and intent != "escalate":
+            help_ = sms_bridge.is_help(own_words)
+            if help_ or (disclosure and sms_bridge.mentions_sms(own_words)) or \
+                    sms_bridge.mentions_sms(own_words, yes_counts=False):
+                kind = "help" if help_ else "yes"
+                recorded = bool(disclosure) and kind == "yes" and await self._record_sms_consent(
+                    prospect, own_words, intent, inbound_id, reply_meta, disclosure)
+                await self.state.update_conversation(convo.id, status="needs_human")
+                if attached_now or recorded:
+                    try:
+                        await self.state.log_action(
+                            action_type="sms_consent_reply" if recorded else f"sms_{kind}_needs_review",
+                            agent="handler", details={"prospect_email": lead_email})
+                    except Exception as e:
+                        logger.debug(f"Handler: bridge log failed: {e}")
+                logger.info(f"Handler: SMS-related reply from {lead_email}"
+                            f"{' kept as evidence' if recorded else ''}; left for a person.")
+                return
 
         # 3. Route based on intent
         if intent == "unsubscribe":
@@ -636,45 +667,97 @@ class Handler:
 
     # ── Automatic replies and out-of-office pauses ──
 
-    def _own_words(self, text: str) -> str:
+    def _own_words(self, text: str, sent_disclosure: str = "") -> str:
         compliance = getattr(self.config, "compliance", None)
         markers = (compliance.opt_out_line_en, compliance.opt_out_line_es) if compliance else ()
-        if sms_bridge.enabled(self.config):
-            # Our quoted disclosure is never the prospect's own words.
-            markers = (*markers, sms_bridge.disclosure_text(self.config)[:60])
+        if sent_disclosure:
+            markers = (*markers, sent_disclosure)
+        # Our quoted disclosure is never the prospect's own words (bridge on or off).
+        markers = (*markers, *sms_bridge.quote_markers(self.config))
         return strip_quoted(text or "", markers)
 
-    async def _record_sms_consent(self, prospect, own_words: str, inbound_id: str) -> None:
-        """Append a YES to the SMS disclosure to sms_consent_replies, when the
-        bridge is on and an email we sent them carried the disclosure.
-        Mercury sends no texts; an SMS tool reads the table."""
-        if not sms_bridge.enabled(self.config):
-            return
-        said_yes, phone = sms_bridge.parse_yes_reply(own_words)
-        if not said_yes:
-            return
-        disclosure = sms_bridge.disclosure_text(self.config)
+    async def _answered_disclosure(self, prospect, reply_meta: dict | None) -> tuple[dict | None, dict | None]:
+        """(direct, in_thread): the sent email carrying the SMS disclosure that this
+        reply answers directly (In-Reply-To, else the last References id), and the
+        one anywhere in its References chain. Never raises."""
+        meta = reply_meta or {}
+        refs = (meta.get("references") or "").split()
+        answered = (meta.get("in_reply_to") or "").strip() or (refs[-1] if refs else "")
+        if not answered and not refs:
+            return None, None
         try:
-            shown = await self.state.sent_disclosure(prospect.id, disclosure)
-            if not shown:
-                logger.info(f"Handler: YES from {prospect.email} but no sent email carried "
-                            "the SMS disclosure; not recorded.")
-                return
-            row_id, created = await self.state.record_sms_consent_reply(
+            direct = await self.state.disclosure_email(prospect.id, [answered]) if answered else None
+            thread = direct or await self.state.disclosure_email(prospect.id, [answered, *refs])
+            return direct, thread
+        except Exception as e:
+            logger.debug(f"Handler: disclosure lookup failed: {e}")
+            return None, None
+
+    async def _record_sms_consent(self, prospect, own_words: str, intent: str, inbound_id: str,
+                                  reply_meta: dict | None, shown: dict) -> bool:
+        """Append a YES to the SMS disclosure to sms_consent_replies. Fails closed:
+        bridge on, a stored inbound message, intent 'interested', a whole-message
+        YES with exactly one valid mobile number, within MAX_REPLY_DAYS of the
+        disclosure email, and no opt-out or exclusion on the address. True when
+        the YES is on record (now or from an earlier attempt)."""
+        meta = reply_meta or {}
+        if not sms_bridge.enabled(self.config) or not inbound_id:
+            return False
+        if intent not in sms_bridge.CONSENT_INTENTS:
+            return False
+        said_yes, phone = sms_bridge.parse_yes_reply(own_words)
+        if not (said_yes and phone):
+            return False
+        try:
+            if (prospect.status in ("opted_out", "lost") or await self.state.find_suppressions(prospect.email)
+                    or await self.state.sms_consent_revoked(prospect.id, prospect.email)):
+                # Once they refused or opted out, any later yes is for a person to judge.
+                logger.info(f"Handler: YES from {prospect.email} ignored: opted out, excluded or refused.")
+                return False
+            replied = received_at(meta.get("date", ""))
+            sent = datetime.fromisoformat(str(shown["sent_at"])) if shown.get("sent_at") else None
+            # Ten minutes of clock skew between servers; a YES before the email is impossible.
+            if (not sent or replied < sent - timedelta(minutes=10)
+                    or replied - sent > timedelta(days=sms_bridge.MAX_REPLY_DAYS)):
+                logger.info(f"Handler: YES from {prospect.email} outside the reply window; not recorded.")
+                return False
+            _, created = await self.state.record_sms_consent_reply(
                 prospect_id=prospect.id, email=prospect.email, inbound_id=inbound_id,
-                phone=phone, reply_excerpt=own_words, disclosure=disclosure,
-                disclosure_outbox_id=shown["id"], disclosure_sent_at=shown.get("sent_at"),
+                phone=phone, reply_excerpt=own_words, disclosure=shown["sms_disclosure"],
+                disclosure_outbox_id=shown["id"], disclosure_message_id=shown.get("message_id") or "",
+                disclosure_sent_at=str(shown["sent_at"]),
+                rfc_message_id=meta.get("message_id", "") or "", reply_date=meta.get("date", "") or "",
+                mailbox=(meta.get("mailbox") or "").lower(),
+            )
+            return created or await self.state.sms_consent_recorded(inbound_id)
+        except Exception as e:
+            # Nothing recorded; the caller still hands the reply to a person.
+            logger.error(f"Handler: SMS consent capture failed for {prospect.email}: {e}")
+            return False
+
+    async def _revoke_sms_consent(self, prospect, own_words: str, inbound_id: str,
+                                  reply_meta: dict | None, exposed: bool = False) -> None:
+        """An opt-out, "no" or "don't text me" from someone who has a recorded YES,
+        or who got the disclosure (exposed), is kept as a revocation (by prospect
+        and address; bridge on or off). Recording it before any YES matters: a
+        newer refusal can be handled before an older YES in the same poll."""
+        try:
+            if not inbound_id:
+                return
+            if not exposed and not await self.state.sms_consent_granted(prospect.id, prospect.email):
+                return
+            meta = reply_meta or {}
+            _, created = await self.state.record_sms_consent_reply(
+                action="revoked", prospect_id=prospect.id, email=prospect.email,
+                inbound_id=inbound_id, reply_excerpt=own_words,
+                rfc_message_id=meta.get("message_id", "") or "",
+                reply_date=meta.get("date", "") or "", mailbox=(meta.get("mailbox") or "").lower(),
             )
             if created:
-                await self.state.log_action(
-                    action_type="sms_consent_reply", agent="handler",
-                    details={"prospect_email": prospect.email, "row_id": row_id,
-                             "phone_given": bool(phone)},
-                )
-                logger.info(f"Handler: SMS consent reply from {prospect.email} kept as evidence.")
+                await self.state.log_action(action_type="sms_consent_revoked", agent="handler",
+                                            details={"prospect_email": prospect.email})
         except Exception as e:
-            # Evidence capture must never break reply handling.
-            logger.warning(f"Handler: SMS consent capture failed for {prospect.email}: {e}")
+            logger.error(f"Handler: SMS consent revocation failed for {prospect.email}: {e}")
 
     def _timezone(self) -> str:
         """The configured timezone: return dates with no zone of their own
@@ -689,6 +772,7 @@ class Handler:
             "thread_ref": msg.thread_ref,
             "message_id": msg.message_id,
             "references": getattr(msg, "references", "") or "",
+            "in_reply_to": getattr(msg, "in_reply_to", "") or "",
             "subject": msg.subject,
             "mailbox": getattr(msg, "mailbox", ""),
             "date": getattr(msg, "date", ""),

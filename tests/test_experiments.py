@@ -1061,7 +1061,7 @@ def test_migration_adds_experiments_and_leaves_old_mail_unassigned():
         drop_experiment_schema(conn)
         conn.execute("INSERT INTO outbox (id, prospect_id, to_email, subject, body, status, step) "
                      "VALUES ('legacy1', 'p1', 'jo@example.org', 's', 'b', 'sent', 1)")
-        conn.execute(f"PRAGMA user_version = {25}")
+        conn.execute("PRAGMA user_version = 25")  # just before the experiments migration (v26)
         conn.commit()
         conn.close()
 

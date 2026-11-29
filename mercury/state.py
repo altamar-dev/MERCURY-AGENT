@@ -10,6 +10,8 @@ upgrade cleanly in place.
 """
 
 import json
+import logging
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, date, timedelta, timezone
@@ -24,6 +26,8 @@ from mercury.models.campaign import Campaign, EmailStep  # noqa: F401 (EmailStep
 from mercury.models.conversation import Conversation, Message  # noqa: F401
 
 from mercury.paths import PROJECT_ROOT
+
+logger = logging.getLogger("mercury.state")
 
 DB_PATH = PROJECT_ROOT / "data" / "mercury.db"
 
@@ -59,6 +63,19 @@ def _split_sql(script: str) -> list[str]:
     if buf.strip(" \n\t;"):
         statements.append(buf.strip())
     return statements
+
+
+_ADD_COLUMN = re.compile(r"^\s*ALTER\s+TABLE\s+(\w+)\s+ADD\s+COLUMN\s+(\w+)", re.IGNORECASE)
+
+
+async def _column_exists(db, statement: str) -> bool:
+    """True when ``statement`` is an ADD COLUMN whose column is already there."""
+    code = "\n".join(line for line in statement.splitlines() if not line.strip().startswith("--"))
+    m = _ADD_COLUMN.match(code)
+    if not m:
+        return False
+    async with db.execute(f"PRAGMA table_info({m.group(1)})") as cur:
+        return m.group(2) in {row[1] for row in await cur.fetchall()}
 
 
 def _norm(value: str | None) -> str:
@@ -1173,24 +1190,35 @@ MIGRATIONS: list[str] = [
     """,
     # ── SMS consent bridge: YES replies kept as evidence (mercury/sms_bridge.py) ──
     """
-    -- One row per inbound reply that said YES to the SMS disclosure. Evidence
-    -- for an SMS tool to read: never updated, never deleted. Mercury itself
-    -- sends no texts.
+    -- The exact SMS disclosure a sent email carried ('' = none). A YES only
+    -- counts as an answer to the email that carried it.
+    ALTER TABLE outbox ADD COLUMN sms_disclosure TEXT DEFAULT '';
+
+    -- Evidence for an SMS tool to read: one 'granted' row per inbound reply
+    -- that said YES to the disclosure email, and a 'revoked' row when that
+    -- person later opts out by email. Never updated, never deleted. Mercury
+    -- itself sends no texts.
     CREATE TABLE IF NOT EXISTS sms_consent_replies (
         id TEXT PRIMARY KEY,
+        action TEXT NOT NULL DEFAULT 'granted' CHECK (action IN ('granted', 'revoked')),
         prospect_id TEXT NOT NULL,
         email TEXT NOT NULL,
         inbound_id TEXT NOT NULL DEFAULT '',
+        rfc_message_id TEXT DEFAULT '',
+        reply_date TEXT DEFAULT '',
+        mailbox TEXT DEFAULT '',
         phone TEXT DEFAULT '',
-        reply_excerpt TEXT NOT NULL,
-        disclosure TEXT NOT NULL,
-        disclosure_outbox_id TEXT NOT NULL,
+        reply_excerpt TEXT NOT NULL DEFAULT '',
+        disclosure TEXT NOT NULL DEFAULT '',
+        disclosure_outbox_id TEXT NOT NULL DEFAULT '',
+        disclosure_message_id TEXT DEFAULT '',
         disclosure_sent_at TIMESTAMP,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
     CREATE UNIQUE INDEX IF NOT EXISTS uq_sms_consent_replies_inbound
-        ON sms_consent_replies(inbound_id) WHERE inbound_id != '';
+        ON sms_consent_replies(action, inbound_id) WHERE inbound_id != '';
     CREATE INDEX IF NOT EXISTS idx_sms_consent_replies_email ON sms_consent_replies(email);
+    CREATE INDEX IF NOT EXISTS idx_sms_consent_replies_prospect ON sms_consent_replies(prospect_id);
     CREATE TRIGGER IF NOT EXISTS trg_sms_consent_replies_no_update BEFORE UPDATE ON sms_consent_replies
     BEGIN
         SELECT RAISE(ABORT, 'sms_consent_replies is append-only');
@@ -1574,6 +1602,11 @@ class StateManager:
                             await self._normalize_ooo_schema(db)
                         elif target not in applied:
                             for statement in _split_sql(script):
+                                if target >= 27 and await _column_exists(db, statement):
+                                    # ADD COLUMN already applied: keep v27+ idempotent.
+                                    logger.info(f"State: migration {target}: column exists, skipped: "
+                                                f"{statement.splitlines()[-1].strip()[:80]}")
+                                    continue
                                 await db.execute(statement)
                         await db.execute(f"PRAGMA user_version = {target}")
                 if version < len(MIGRATIONS):
@@ -2216,7 +2249,7 @@ class StateManager:
     _OUTBOX_COLUMNS = frozenset({
         "status", "error", "message_id", "thread_ref", "sent_at",
         "subject", "body", "send_at", "provider", "mailbox", "manually_edited",
-        "company_id", "in_reply_to", "thread_references", "thread_subject",
+        "company_id", "in_reply_to", "thread_references", "thread_subject", "sms_disclosure",
     })
 
     @staticmethod
@@ -2885,51 +2918,86 @@ class StateManager:
 
     # ── SMS consent bridge (mercury/sms_bridge.py) ──
 
-    async def sent_disclosure(self, prospect_id: str, disclosure: str) -> dict | None:
-        """The most recent sent email to this prospect whose body carried the
-        SMS disclosure, or None. A YES only counts when they saw it."""
-        if not disclosure:
+    async def disclosure_email(self, prospect_id: str, message_ids: list[str]) -> dict | None:
+        """The sent email to this prospect that carried the SMS disclosure and
+        whose Message-ID the reply answers (In-Reply-To / References), or None."""
+        ids = [m.strip() for m in message_ids if m and m.strip()]
+        if not ids:
             return None
+        marks = ",".join("?" * len(ids))
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                "SELECT id, sent_at FROM outbox WHERE prospect_id = ? AND status = 'sent' "
-                "AND instr(body, ?) > 0 ORDER BY sent_at DESC LIMIT 1",
-                (prospect_id, disclosure),
+                f"SELECT id, sent_at, message_id, sms_disclosure, mailbox FROM outbox "
+                f"WHERE prospect_id = ? AND status = 'sent' AND sms_disclosure != '' "
+                f"AND message_id IN ({marks}) ORDER BY sent_at DESC LIMIT 1",
+                (prospect_id, *ids),
             ) as cur:
                 row = await cur.fetchone()
         return dict(row) if row else None
 
     async def record_sms_consent_reply(
-        self, *, prospect_id: str, email: str, inbound_id: str, phone: str,
-        reply_excerpt: str, disclosure: str, disclosure_outbox_id: str,
-        disclosure_sent_at: str | None,
+        self, *, action: str = "granted", prospect_id: str, email: str, inbound_id: str,
+        phone: str = "", reply_excerpt: str = "", disclosure: str = "",
+        disclosure_outbox_id: str = "", disclosure_message_id: str = "",
+        disclosure_sent_at: str | None = None, rfc_message_id: str = "",
+        reply_date: str = "", mailbox: str = "",
     ) -> tuple[str, bool]:
-        """Append the evidence row. The same inbound message is recorded once.
-        Returns (row id, created)."""
+        """Append one evidence row; the same inbound message is recorded once per
+        action. Returns (row id or '', created). Refuses without an inbound id."""
+        if not inbound_id:
+            return "", False
+        row_id = _new_id()
         async with self._connect() as db:
-            if inbound_id:
-                async with db.execute(
-                    "SELECT id FROM sms_consent_replies WHERE inbound_id = ?", (inbound_id,)
-                ) as cur:
-                    found = await cur.fetchone()
-                if found:
-                    return found[0], False
-            row_id = _new_id()
-            await db.execute(
-                """INSERT INTO sms_consent_replies (id, prospect_id, email, inbound_id, phone,
-                   reply_excerpt, disclosure, disclosure_outbox_id, disclosure_sent_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (row_id, prospect_id, _norm(email), inbound_id, phone, reply_excerpt[:2000],
-                 disclosure, disclosure_outbox_id, disclosure_sent_at))
+            cur = await db.execute(
+                """INSERT INTO sms_consent_replies (id, action, prospect_id, email, inbound_id,
+                   rfc_message_id, reply_date, mailbox, phone, reply_excerpt, disclosure,
+                   disclosure_outbox_id, disclosure_message_id, disclosure_sent_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT DO NOTHING""",
+                (row_id, action, prospect_id, _norm(email), inbound_id, rfc_message_id,
+                 reply_date, mailbox, phone, reply_excerpt[:2000], disclosure,
+                 disclosure_outbox_id, disclosure_message_id, disclosure_sent_at))
+            created = cur.rowcount == 1
             await db.commit()
-        return row_id, True
+        return (row_id if created else ""), created
+
+    async def sms_consent_granted(self, prospect_id: str, email: str = "") -> bool:
+        """Any 'granted' evidence for this prospect or this address."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT 1 FROM sms_consent_replies WHERE action = 'granted' "
+                "AND (prospect_id = ? OR email = ?) LIMIT 1",
+                (prospect_id, _norm(email)),
+            ) as cur:
+                return await cur.fetchone() is not None
+
+    async def sms_consent_revoked(self, prospect_id: str, email: str = "") -> bool:
+        """Any 'revoked' evidence for this prospect or this address."""
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT 1 FROM sms_consent_replies WHERE action = 'revoked' "
+                "AND (prospect_id = ? OR email = ?) LIMIT 1",
+                (prospect_id, _norm(email)),
+            ) as cur:
+                return await cur.fetchone() is not None
+
+    async def sms_consent_recorded(self, inbound_id: str) -> bool:
+        """A 'granted' row already exists for this inbound message (a retry)."""
+        if not inbound_id:
+            return False
+        async with self._connect() as db:
+            async with db.execute(
+                "SELECT 1 FROM sms_consent_replies WHERE action = 'granted' AND inbound_id = ? LIMIT 1",
+                (inbound_id,),
+            ) as cur:
+                return await cur.fetchone() is not None
 
     async def list_sms_consent_replies(self, limit: int = 200) -> list[dict]:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
-                "SELECT * FROM sms_consent_replies ORDER BY created_at DESC, id LIMIT ?", (limit,)
+                "SELECT rowid AS seq, * FROM sms_consent_replies ORDER BY rowid DESC LIMIT ?", (limit,)
             ) as cur:
                 return [dict(r) for r in await cur.fetchall()]
 
