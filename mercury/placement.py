@@ -494,13 +494,16 @@ async def run(state, config, env, pool, *, subject: str, body: str,
     """Send the test, read the seeds until everything is found or the wait
     is over, store the rows and the summary. Returns ``{run_id, rows,
     summary}``. Never touches the outbox."""
-    from mercury.agents.sender import with_legal_footer
+    from mercury import sms_bridge
+    from mercury.agents.sender import is_spanish, with_legal_footer
 
     p = plan(config, env, pool, only)
     if p["problems"]:
         raise PlacementError(" ".join(p["problems"]))
     say = progress or (lambda _msg: None)
-    body_out = with_legal_footer(config, body)
+    # Email 1 exactly as prospects get it, SMS disclosure included when on.
+    body_out = with_legal_footer(config, sms_bridge.with_disclosure(
+        config, body, step=1, spanish=is_spanish(body)))
     senders = [(f["email"], f["domain"], "fleet", f["provider"])
                for f in p["fleet"] if f["configured"]]
     if p["control"] and p["control"]["configured"]:

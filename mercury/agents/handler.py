@@ -19,7 +19,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 
 from mercury import bounces as bounce_policy
-from mercury import ooo
+from mercury import ooo, sms_bridge
 from mercury.brain import Brain
 from mercury.config import MercuryConfig, EnvConfig
 from mercury.integrations.instantly import InstantlyClient
@@ -421,6 +421,11 @@ class Handler:
             await self.state.update_conversation(convo.id, stage=new_stage)
             convo.stage = new_stage
 
+        # 2c. SMS consent bridge (off by default): keep a YES to the
+        # disclosure as evidence. An opt-out or escalation never counts.
+        if intent not in ("unsubscribe", "escalate"):
+            await self._record_sms_consent(prospect, own_words, inbound_id)
+
         # 3. Route based on intent
         if intent == "unsubscribe":
             # Honor opt-outs ALWAYS. No reply, no future contact.
@@ -633,10 +638,43 @@ class Handler:
 
     def _own_words(self, text: str) -> str:
         compliance = getattr(self.config, "compliance", None)
-        return strip_quoted(
-            text or "",
-            (compliance.opt_out_line_en, compliance.opt_out_line_es) if compliance else (),
-        )
+        markers = (compliance.opt_out_line_en, compliance.opt_out_line_es) if compliance else ()
+        if sms_bridge.enabled(self.config):
+            # Our quoted disclosure is never the prospect's own words.
+            markers = (*markers, sms_bridge.disclosure_text(self.config)[:60])
+        return strip_quoted(text or "", markers)
+
+    async def _record_sms_consent(self, prospect, own_words: str, inbound_id: str) -> None:
+        """Append a YES to the SMS disclosure to sms_consent_replies, when the
+        bridge is on and an email we sent them carried the disclosure.
+        Mercury sends no texts; an SMS tool reads the table."""
+        if not sms_bridge.enabled(self.config):
+            return
+        said_yes, phone = sms_bridge.parse_yes_reply(own_words)
+        if not said_yes:
+            return
+        disclosure = sms_bridge.disclosure_text(self.config)
+        try:
+            shown = await self.state.sent_disclosure(prospect.id, disclosure)
+            if not shown:
+                logger.info(f"Handler: YES from {prospect.email} but no sent email carried "
+                            "the SMS disclosure; not recorded.")
+                return
+            row_id, created = await self.state.record_sms_consent_reply(
+                prospect_id=prospect.id, email=prospect.email, inbound_id=inbound_id,
+                phone=phone, reply_excerpt=own_words, disclosure=disclosure,
+                disclosure_outbox_id=shown["id"], disclosure_sent_at=shown.get("sent_at"),
+            )
+            if created:
+                await self.state.log_action(
+                    action_type="sms_consent_reply", agent="handler",
+                    details={"prospect_email": prospect.email, "row_id": row_id,
+                             "phone_given": bool(phone)},
+                )
+                logger.info(f"Handler: SMS consent reply from {prospect.email} kept as evidence.")
+        except Exception as e:
+            # Evidence capture must never break reply handling.
+            logger.warning(f"Handler: SMS consent capture failed for {prospect.email}: {e}")
 
     def _timezone(self) -> str:
         """The configured timezone: return dates with no zone of their own

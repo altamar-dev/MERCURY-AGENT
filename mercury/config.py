@@ -382,6 +382,12 @@ class ComplianceConfig(BaseModel):
     postal_address: str = ""
     opt_out_line_en: str = 'Not relevant? Reply "unsubscribe" and you won\'t hear from me again.'
     opt_out_line_es: str = '¿No es para ti? Responde "baja" y no te escribo más.'
+    # SMS consent bridge (mercury/sms_bridge.py, docs/sms-consent-bridge.md).
+    # Off by default. When on, email 1 of an English sequence carries the
+    # disclosure, and a YES reply is kept as evidence in sms_consent_replies.
+    # Mercury itself never sends a text. {sender} renders as "<first name> at <company>".
+    sms_consent_bridge: bool = False
+    sms_disclosure_en: str = ""
 
 
 DEMO_KINDS = ("voice", "website")

@@ -9,6 +9,12 @@ minor versions can still change behaviour.
 
 ### Added
 
+- **SMS consent bridge (off by default).** With `compliance.sms_consent_bridge: true`, email 1 of
+  an English sequence carries an SMS disclosure above the legal footer, and a YES reply (own
+  words, after a sent email that carried the disclosure, never an opt-out) is appended to the new
+  append-only `sms_consent_replies` table with the excerpt, any phone number, the exact
+  disclosure and the email that carried it (migration v27). `mercury sms-consents` lists them.
+  Mercury sends no texts. See docs/sms-consent-bridge.md.
 - **One word limit per step, enforced before anything is staged.** `writer.word_limits`
   (defaults 90, 80 and 50) is the only place a length lives: every prompt number is rendered
   from it, the static markdown no longer states a body length, and the same limits are

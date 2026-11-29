@@ -1171,6 +1171,35 @@ MIGRATIONS: list[str] = [
             WHERE g.generation_id = NEW.generation_id AND g.arm_id IS NOT NULL);
     END;
     """,
+    # ── SMS consent bridge: YES replies kept as evidence (mercury/sms_bridge.py) ──
+    """
+    -- One row per inbound reply that said YES to the SMS disclosure. Evidence
+    -- for an SMS tool to read: never updated, never deleted. Mercury itself
+    -- sends no texts.
+    CREATE TABLE IF NOT EXISTS sms_consent_replies (
+        id TEXT PRIMARY KEY,
+        prospect_id TEXT NOT NULL,
+        email TEXT NOT NULL,
+        inbound_id TEXT NOT NULL DEFAULT '',
+        phone TEXT DEFAULT '',
+        reply_excerpt TEXT NOT NULL,
+        disclosure TEXT NOT NULL,
+        disclosure_outbox_id TEXT NOT NULL,
+        disclosure_sent_at TIMESTAMP,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_sms_consent_replies_inbound
+        ON sms_consent_replies(inbound_id) WHERE inbound_id != '';
+    CREATE INDEX IF NOT EXISTS idx_sms_consent_replies_email ON sms_consent_replies(email);
+    CREATE TRIGGER IF NOT EXISTS trg_sms_consent_replies_no_update BEFORE UPDATE ON sms_consent_replies
+    BEGIN
+        SELECT RAISE(ABORT, 'sms_consent_replies is append-only');
+    END;
+    CREATE TRIGGER IF NOT EXISTS trg_sms_consent_replies_no_delete BEFORE DELETE ON sms_consent_replies
+    BEGIN
+        SELECT RAISE(ABORT, 'sms_consent_replies is append-only');
+    END;
+    """,
 ]
 
 
@@ -2853,6 +2882,56 @@ class StateManager:
         async with self._connect() as db:
             db.row_factory = aiosqlite.Row
             return await _matching_rules(db, email)
+
+    # ── SMS consent bridge (mercury/sms_bridge.py) ──
+
+    async def sent_disclosure(self, prospect_id: str, disclosure: str) -> dict | None:
+        """The most recent sent email to this prospect whose body carried the
+        SMS disclosure, or None. A YES only counts when they saw it."""
+        if not disclosure:
+            return None
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT id, sent_at FROM outbox WHERE prospect_id = ? AND status = 'sent' "
+                "AND instr(body, ?) > 0 ORDER BY sent_at DESC LIMIT 1",
+                (prospect_id, disclosure),
+            ) as cur:
+                row = await cur.fetchone()
+        return dict(row) if row else None
+
+    async def record_sms_consent_reply(
+        self, *, prospect_id: str, email: str, inbound_id: str, phone: str,
+        reply_excerpt: str, disclosure: str, disclosure_outbox_id: str,
+        disclosure_sent_at: str | None,
+    ) -> tuple[str, bool]:
+        """Append the evidence row. The same inbound message is recorded once.
+        Returns (row id, created)."""
+        async with self._connect() as db:
+            if inbound_id:
+                async with db.execute(
+                    "SELECT id FROM sms_consent_replies WHERE inbound_id = ?", (inbound_id,)
+                ) as cur:
+                    found = await cur.fetchone()
+                if found:
+                    return found[0], False
+            row_id = _new_id()
+            await db.execute(
+                """INSERT INTO sms_consent_replies (id, prospect_id, email, inbound_id, phone,
+                   reply_excerpt, disclosure, disclosure_outbox_id, disclosure_sent_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (row_id, prospect_id, _norm(email), inbound_id, phone, reply_excerpt[:2000],
+                 disclosure, disclosure_outbox_id, disclosure_sent_at))
+            await db.commit()
+        return row_id, True
+
+    async def list_sms_consent_replies(self, limit: int = 200) -> list[dict]:
+        async with self._connect() as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM sms_consent_replies ORDER BY created_at DESC, id LIMIT ?", (limit,)
+            ) as cur:
+                return [dict(r) for r in await cur.fetchall()]
 
     async def add_suppression(
         self, kind: str, value: str, *, source: str, reason: str = "",

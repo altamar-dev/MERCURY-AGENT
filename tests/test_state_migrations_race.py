@@ -96,7 +96,7 @@ async def test_pre_merge_dev_db_gets_the_mailbox_column(tmp_path):
 def test_migration_order_contact_policy_v14_v15_then_pauses_v16_demos_v17():
     # main shipped v14/v15 (exclusions, manual review) first; the
     # integration/p0 work (out-of-office pauses, demo gate) comes after.
-    assert len(MIGRATIONS) == 26
+    assert len(MIGRATIONS) == 27
     assert "CREATE TABLE suppressions" in MIGRATIONS[13]
     assert "requires_manual_review" in MIGRATIONS[14]
     assert "CREATE TABLE IF NOT EXISTS sequence_pauses" in MIGRATIONS[15]
@@ -109,6 +109,7 @@ def test_migration_order_contact_policy_v14_v15_then_pauses_v16_demos_v17():
     assert "ALTER TABLE outbox ADD COLUMN flags " in MIGRATIONS[23]
     assert "CREATE TABLE inbound_messages" in MIGRATIONS[24]
     assert "CREATE TABLE experiments" in MIGRATIONS[25]
+    assert "CREATE TABLE IF NOT EXISTS sms_consent_replies" in MIGRATIONS[26]
 
 
 _FULL_TABLES = {"suppressions", "company_holds", "sequence_pauses", "demos",
